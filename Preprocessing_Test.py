@@ -1,6 +1,6 @@
 import re
 from docx import Document
-
+import pandas as pd
 
 """
 TODO Fix finding these keywords and make them more robust and accurate. For example, "objection" should be found even if it is part of a longer word like "objectionable". as well as it actually work
@@ -15,19 +15,18 @@ def extract_text_from_docx(doc_path):
 	doc = Document(doc_path)
 	return "\n".join([paragraph.text for paragraph in doc.paragraphs])
 
-def strip_non_testimonial_sections(text):
-	"""
-	Removes non-testimonial sections from the text, such as the start of the proceedings, and any text after the testimony ends.
-	"""
-	keyword = "P R O C E E D I N G S"
-	keyword2 = "O R D E R"
-	if keyword in text:
-		relevant_text = text.split(keyword, 1)[1].strip()
-	else:
-		relevant_text = text.strip()
-	if keyword2 in text:
-		relevant_text = text.split(keyword2, 1)[0].strip()
-	return relevant_text
+def strip_non_testimonial_sections(text: str) -> str:
+    start_pattern = r"P\s*R\s*O\s*C\s*E\s*E\s*D\s*I\s*N\s*G\s*S"
+    end_pattern = r"O\s*R\s*D\s*E\s*R"
+    relevant_text = text
+    start_match = re.search(start_pattern, relevant_text, re.IGNORECASE)
+    if start_match:
+        relevant_text = relevant_text[start_match.end():]
+    end_match = re.search(end_pattern, relevant_text, re.IGNORECASE)
+    if end_match:
+        relevant_text = relevant_text[:end_match.start()]
+
+    return relevant_text.strip()
 
 def split_relevant_text(text):
 	"""
@@ -46,9 +45,9 @@ def split_relevant_text(text):
 	for line in relevant_text.split('\n'):
 		entry = {}
 		line_s = line.strip()
-		entry["IsProcedural"] = True if any(keyword in line_s.lower() for keyword in procedural_keywords) else False
 		if not line_s:
 			continue 
+		# Check for proceeding markers
 		if re.match(r'^=[\s=]+$', line_s):
 			if in_proceeding:
 				in_proceeding = False
@@ -57,22 +56,28 @@ def split_relevant_text(text):
 			else:
 				in_proceeding = True
 			continue
-
+		# If we're in a proceeding block, get the text and continue to the next line
 		if in_proceeding:
 			proceeding_text.append(line_s)
 			continue
+
+
 		# Check for Q. or A.
 		qna_match = re.match(r'^(Q|A)\.\s*(.*)', line_s)
 		if qna_match:
+			print(f"Current subject: {current_subj}, Q speaker: {q_speaker}, Line: {line_s}")
 			qna_type = qna_match.group(1)
 			text_val = qna_match.group(2).strip()
 
-			speaker = current_subj if qna_type == 'A' else q_speaker
 
+			# Assume A == WITNESS since they are all witness testimony
+			speaker = "WITNESS" if qna_type == 'A' else q_speaker
+
+			if not speaker:
+				speaker = current_subj
 			entry = {
 				"text": text_val,
 				"subj": speaker,
-				"IsProcedural": entry["IsProcedural"]
 			}
 			if current_proceeding:
 				entry["proceeding"] = current_proceeding
@@ -85,17 +90,14 @@ def split_relevant_text(text):
 		subj_match = re.match(r'^([^a-z:\n]+):(.*)', line_s)
 		if subj_match:
 			new_subj = subj_match.group(1).strip()
+			current_subj = new_subj
 			text_val = subj_match.group(2).strip()
-
-			if current_subj and current_subj != new_subj:
+			if current_subj and current_subj != "WITNESS":
 				q_speaker = current_subj 
 				
-			current_subj = new_subj
-
 			entry = {
 				"text": text_val,
 				"subj": current_subj,
-				"IsProcedural": entry["IsProcedural"]
 			}
 			if current_proceeding:
 				entry["proceeding"] = current_proceeding
@@ -107,12 +109,19 @@ def split_relevant_text(text):
 				arr[-1]["text"] += " " + line_s 
 			else:
 				arr[-1]["text"] = line_s
+	for item in arr:
+		if not item["text"] or item["text"] == "":
+			arr.remove(item)
+			continue
+		item.update({"IsProcedural": True if any(keyword in item["text"].lower() for keyword in procedural_keywords) else False})
 	return arr
 
 if __name__ == "__main__":
-	doc_path = "<insert doc path here>"
+	doc_path = "Docs/NOVEMBER-28-2019-TESTIMONY-OF-ROEL-SAMONTE.docx"
 	text = extract_text_from_docx(doc_path)
 	arr = split_relevant_text(text)
 	print(f"Total entries: {len(arr)}")
 	for item in arr:
 		print(item)
+	df = pd.DataFrame(arr)
+	df.to_csv("output.csv", index=False)
