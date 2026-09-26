@@ -8,3 +8,4 @@ Docs/
 faiss_index/
 __pycache__/
 excel/
+IgnoreByGit/
