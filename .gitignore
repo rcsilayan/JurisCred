@@ -2,6 +2,7 @@ venv/
 .venv/
 env/
 ENV/
+.env/
 env.bak/
 venv.bak/
 Docs/
@@ -9,3 +10,5 @@ faiss_index/
 __pycache__/
 excel/
 IgnoreByGit/
+.env
+models/
