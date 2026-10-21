@@ -239,12 +239,9 @@ def run_program(query, relevant_texts, witness_id, NLI_model, NLI_tokenizer, Cre
 
     # Start NLI
     df["Relationship"] = df.apply(lambda row: classify_relationship(row["claim"], row["evidence"], device, NLI_model, NLI_tokenizer), axis=1)
-    evidence_dict = {}
     evidence_list = []
     for _, row in df.iterrows():
-        evidence_dict["evidence"] = row["evidence"]
-        evidence_dict["relationship"] = row["Relationship"]
-        evidence_list.append(evidence_dict)
+        evidence_list.append({"evidence": row["evidence"], "relationship": row["Relationship"]})
     # Start Credibility Assessment
     supporting_statements = "Supporting evidence:\n"
     contradict_statements = "Contradicting evidence:\n"
