@@ -17,7 +17,6 @@ Set the Hugging Face Hub to offline mode.
 Set as comment during initial run to allow model download, then uncomment for offline use.
 """
 load_dotenv()
-
 os.environ["HF_HUB_OFFLINE"] = "1"
 MODEL_NAME = 'sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2'
 EMBED_MODEL = SentenceTransformer(MODEL_NAME, device='cpu')
@@ -118,19 +117,6 @@ def search_knowledge_base(index, query, arr, top_k=5):
             results.append(arr[idx])
     return distances, results
 
-def extract_text_from_docx(doc_path):
-    """
-    Extracts text from a .docx file and returns it as a single string.
-    """
-    return docx_Preprocessing_Test.extract_text_from_docx(doc_path)
-
-def split_relevant_text(text):
-    """
-    Splits the text into relevant sections for further processing.
-    """
-    return docx_Preprocessing_Test.split_relevant_text(text)
-
-
 def tokenize_inputs(seq1, seq2, tokenizer):
     inputs = tokenizer(
         seq1, seq2,
@@ -193,19 +179,28 @@ def shap_explain():
     # TODO implement the SHAP explanation logic
     pass
 
-def run_program(query, relevant_texts, witness_id, NLI_model, NLI_tokenizer, Cred_model, Cred_tokenizer, k=5):
+def arrange_df_to_arr(df):
+    arr = []
+    for _, row in df.iterrows():
+        row_value = {}
+        text_dict = {}
+        text_dict["Q"] = row["question"]
+        text_dict["A"] = row["answer"]
+        row_value["text"] = text_dict
+        row_value["witness_id"] = row["witness_id"]
+        row_value["stage"] = row["stage"]
+
+        arr.append(row_value)
+    return arr
+
+def run_program(query, relevant_texts, witness_id, NLI_model, NLI_tokenizer, Cred_model, Cred_tokenizer, df_xl, k=6):
     # Get or create knowledge base from document
-    if witness_id == 1:
-        doc_path = "Docs/NOVEMBER-28-2019-TESTIMONY-OF-ROEL-SAMONTE.docx"
-    else:
-        doc_path = "Docs/TESTIMONY-OF-JESSICA-SEMANES-AUG.-15-2013.docx"
-    base_name = Path(doc_path).stem
+    base_name = f"witness_{witness_id}"
     index_file = f"faiss_index/{base_name}.faiss"
     data_file = f"faiss_index/faiss_data/{base_name}_data.json"
-
+    df_xl = df_xl[df_xl["witness_id"] == witness_id] 
     if not (os.path.exists(index_file) and os.path.exists(data_file)):
-        text = docx_Preprocessing_Test.extract_text_from_docx(doc_path)
-        arr = docx_Preprocessing_Test.split_relevant_text(text)
+        arr = arrange_df_to_arr(df_xl)
     else:
         arr = []
     index, arr = get_or_create_knowledge_base(arr, index_file, data_file)
@@ -218,9 +213,14 @@ def run_program(query, relevant_texts, witness_id, NLI_model, NLI_tokenizer, Cre
     df = pd.DataFrame(results)
     temp = pd.DataFrame()
     temp["evidence"] = df["text"].apply(lambda x: (f'Question: {str(x.get("Q") or "")} Answer: {str(x.get("A") or "")}').strip() if isinstance(x, dict) else None)
-    
+
+    df = pd.concat([temp, df], axis=1, join="outer")
+    df = df.drop(columns=["text"], inplace=False)
+    df["claim"] = search_query
+    df = df[df["claim"] != df["evidence"]]
+
     num_of_related = 0
-    for _, row in temp.iterrows():
+    for _, row in df.iterrows():
         if row["evidence"] in relevant_texts:
             num_of_related += 1
     precision_at_k = num_of_related / k
@@ -231,17 +231,12 @@ def run_program(query, relevant_texts, witness_id, NLI_model, NLI_tokenizer, Cre
     else:
         recall_at_k = None
         print("No True relevant text")
-    
-    
-    df = pd.concat([temp, df], axis=1, join="outer")
-    df = df.drop(columns=["text"], inplace=False)
-    df["claim"] = search_query
-
     # Start NLI
+    # Reassign the dataframe to keep only non-matching rows
     df["Relationship"] = df.apply(lambda row: classify_relationship(row["claim"], row["evidence"], device, NLI_model, NLI_tokenizer), axis=1)
-    evidence_dict = {}
     evidence_list = []
     for _, row in df.iterrows():
+        evidence_dict = {}
         evidence_dict["evidence"] = row["evidence"]
         evidence_dict["relationship"] = row["Relationship"]
         evidence_list.append(evidence_dict)
@@ -266,7 +261,7 @@ def run_program(query, relevant_texts, witness_id, NLI_model, NLI_tokenizer, Cre
     return credibility, precision_at_k, recall_at_k, evidence_list
 
 if __name__ == "__main__":
-    df_assess = pd.read_excel('excel/assess_pipeline.xlsx')
+    df_assess = pd.read_excel("excel/Credibility_updated_dataset.xlsx")
     df_assess["supporting_evidence"] = df_assess["supporting_evidence"].apply(lambda row: ast.literal_eval(row))
     df_assess["contradicting_evidence"] = df_assess["contradicting_evidence"].apply(lambda row: ast.literal_eval(row))
     device = get_device()
@@ -290,7 +285,7 @@ if __name__ == "__main__":
                     a_text = evidence.get("A", "")
                     formatted_evidence = f'Question: {q_text} Answer: {a_text}'.strip()
                     relevant_texts.append(formatted_evidence)
-        pred, p_at_k, r_at_k, evidence_dict = run_program(query, relevant_texts, row["witness_id"], NLI_model, NLI_tokenizer, Cred_model, Cred_tokenizer)
+        pred, p_at_k, r_at_k, evidence_dict = run_program(query, relevant_texts, row["witness_id"], NLI_model, NLI_tokenizer, Cred_model, Cred_tokenizer, df_assess)
         df_assess.at[idx, "cred_prediction"] = pred
         df_assess.at[idx, "p_at_k"] = p_at_k
         df_assess.at[idx, "r_at_k"] = r_at_k

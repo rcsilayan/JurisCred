@@ -12,3 +12,4 @@ excel/
 IgnoreByGit/
 .env
 models/
+*.xlsx
