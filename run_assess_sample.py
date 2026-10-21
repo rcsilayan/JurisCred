@@ -39,16 +39,20 @@ for idx, row in sample.iterrows():
     items = [(fmt(e), "support") for e in row.supporting_evidence] + \
             [(fmt(e), "contradict") for e in row.contradicting_evidence]
     t0 = time.time()
-    out = se.shap_explain(claim, [text for text, _ in items], models=models, max_evals=MAX_EVALS)
-    cred = out["credibility"]["predicted_label"] if out["credibility"] else None
+    out = se.shap_explain(claim, [text for text, _ in items], models=models, max_evals=MAX_EVALS,
+                          token_level_credibility=False)
+    ev = out["credibility_evidence_level"]
+    cred = ev["predicted_label"] if ev else None
     print(f"\nrow {idx} witness={row.witness_id} true={'CREDIBLE' if row.credibility_label else 'NON_CREDIBLE'} "
           f"pred={cred} abstained={out['abstained']} ({time.time() - t0:.0f}s)")
     for (_, annotated), nli in zip(items, out["nli"]):
         print(f"   NLI annotated={annotated:10s} predicted={nli['predicted_label']:10s} "
               f"p={max(nli['probabilities'].values()):.2f}")
-    if cred:
-        top = sorted(out["credibility"]["tokens"], key=lambda t: abs(t["shap"]), reverse=True)[:6]
-        print("   cred top tokens:", [(t["token"].strip(), round(t["shap"], 3)) for t in top])
+    if ev:
+        print(f"   credibility, evidence level (explaining {ev['explained_label']}, "
+              f"p={ev['probabilities'][ev['explained_label']]:.2f}, base={ev['base_value']:.2f}):")
+        for it in ev["items"]:
+            print(f"      {it['shap']:+.3f} [{it['relationship']}] {it['evidence'][:60]}")
     records.append({"row": int(idx), "true_label": int(row.credibility_label),
                     "annotated": [a for _, a in items], "result": out})
 

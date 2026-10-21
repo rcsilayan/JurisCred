@@ -59,12 +59,54 @@ def check(name, bundle, claim, evidence, max_evals):
     return ok_add and ok_label
 
 
+def check_evidence_level(bundle):
+    """Evidence-level SHAP must be exactly additive and equal brute-force Shapley values."""
+    from itertools import combinations
+    from math import factorial
+
+    labelled = [
+        ("Question: Who drove the tricycle that day? Answer: My driver did.", "support"),
+        ("Question: Did you hire him? Answer: Yes, I hired him last year.", "support"),
+        ("Question: Did you fire him? Answer: Yes, I let him go in March.", "contradict"),
+    ]
+    result = se.explain_evidence_level(bundle, CLAIM, labelled)
+    json.dumps(result)
+    cls = {v: k for k, v in bundle.id2label.items()}[result["explained_label"]]
+
+    def value(subset):
+        text = se.build_credibility_evidence([labelled[i] for i in sorted(subset)])[0]
+        return float(bundle.predict_proba(CLAIM, [text])[0][cls])
+
+    n = len(labelled)
+    brute = []
+    for i in range(n):
+        others = [j for j in range(n) if j != i]
+        phi = 0.0
+        for k in range(n):
+            for s in combinations(others, k):
+                w = factorial(k) * factorial(n - k - 1) / factorial(n)
+                phi += w * (value(set(s) | {i}) - value(set(s)))
+        brute.append(phi)
+
+    lib = [it["shap"] for it in result["items"]]
+    max_diff = max(abs(a - b) for a, b in zip(lib, brute))
+    ok = result["additivity_gap"] < 1e-4 and max_diff < 1e-4
+    print(f"[cred evidence-level] predicted={result['predicted_label']} "
+          f"additivity gap={result['additivity_gap']:.2e}, max diff vs brute-force Shapley={max_diff:.2e} -> "
+          f"{'OK' if ok else 'FAIL'}")
+    for it in result["items"]:
+        print(f"   {it['shap']:+.3f}  [{it['relationship']}] {it['evidence'][:70]}")
+    return ok
+
+
 if __name__ == "__main__":
     models = se.load_models("cpu")
     results = [
         check("nli", models["nli"], CLAIM, EVIDENCE[0], max_evals=200),
         check("cred", models["cred"], CLAIM, CRED_EVIDENCE, max_evals=300),
     ]
+
+    results.append(check_evidence_level(models["cred"]))
 
     abstain = se.shap_explain(CLAIM, [], models=models, max_evals=100)
     json.dumps(abstain)
