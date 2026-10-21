@@ -190,41 +190,100 @@ def shap_explain():
     # TODO implement the SHAP explanation logic
     pass
 
-if __name__ == "__main__":
-    doc_path = "Docs/NOVEMBER-28-2019-TESTIMONY-OF-ROEL-SAMONTE.docx"
+def run_program(query, relevant_texts, witness_id, k=5):
+    # Get or create knowledge base from document
+    if witness_id == 1:
+        doc_path = "Docs/NOVEMBER-28-2019-TESTIMONY-OF-ROEL-SAMONTE.docx"
+    else:
+        doc_path = "Docs/TESTIMONY-OF-JESSICA-SEMANES-AUG.-15-2013.docx"
     base_name = Path(doc_path).stem
     index_file = f"faiss_index/{base_name}.faiss"
     data_file = f"faiss_index/faiss_data/{base_name}_data.json"
 
-    # Only parse document if index files don't already exist
     if not (os.path.exists(index_file) and os.path.exists(data_file)):
         text = docx_Preprocessing_Test.extract_text_from_docx(doc_path)
         arr = docx_Preprocessing_Test.split_relevant_text(text)
     else:
         arr = []
-
     index, arr = get_or_create_knowledge_base(arr, index_file, data_file)
 
-    search_query = "Q: Mr. Witness, is he still your driver? A: Yes, your honor"
-    distances, results = search_knowledge_base(index, search_query, arr)
+    # Find similar sentences in knowledge base
+    search_query = query
+    distances, results = search_knowledge_base(index, search_query, arr, k)
+
+    # Process knowledge base query
     df = pd.DataFrame(results)
     temp = pd.DataFrame()
-    temp["evidence"] = df["text"].apply(lambda x: (f'Q: {str(x.get("Q") or "")}' + " " + f'A: {str(x.get("A") or "")}').strip() if isinstance(x, dict) else None)    
+    temp["evidence"] = df["text"].apply(lambda x: (f'Question: {str(x.get("Q") or "")} Answer: {str(x.get("A") or "")}').strip() if isinstance(x, dict) else None)
+    
+    num_of_related = 0
+    for _, row in temp.iterrows():
+        if row["evidence"] in relevant_texts:
+            num_of_related += 1
+    precision_at_k = num_of_related / k
+    print(f"{precision_at_k:.2f}")
+    if len(relevant_texts) != 0:
+        recall_at_k = num_of_related / len(relevant_texts)
+        print(f"{recall_at_k:.2f}")
+    else:
+        recall_at_k = None
+        print("No True relevant text")
+    
+    
     df = pd.concat([temp, df], axis=1, join="outer")
     df = df.drop(columns=["text"], inplace=False)
     df["claim"] = search_query
-    print("Distances:", distances)
-    print("Results:", results)
+
+    # Start NLI
     device = get_device()
     model = init_NLI_model(device)
     df["Relationship"] = df.apply(lambda row: classify_relationship(row["claim"], row["evidence"], device, model), axis=1)
+
+    # Start Credibility Assessment
     supporting_statements = "Supporting evidence:\n"
     contradict_statements = "Contradicting evidence:\n"
+    num_of_evidence = 0
     for _, row in df.iterrows():
         if row["Relationship"] == 'support':
             supporting_statements = supporting_statements + row["evidence"].strip() + "\n"
+            num_of_evidence += 1
         elif row["Relationship"] == 'contradict':
             contradict_statements = contradict_statements + row["evidence"].strip() + "\n"
+            num_of_evidence += 1
     evidences = supporting_statements + contradict_statements
-    credibility = classify_credibility(search_query, evidences, device)
+    if num_of_evidence > 1:
+        credibility = classify_credibility(search_query, evidences, device)
+    else:
+        print("No relevant evidence is passed to the credibility classifier, model will abstain from classifying")
+        return None, precision_at_k, recall_at_k
     print(f"Claim: {search_query} | Credibility: {credibility}")
+    return credibility, precision_at_k, recall_at_k
+
+if __name__ == "__main__":
+    df_assess = pd.read_excel('excel/assess_pipeline.xlsx')
+    relevant_texts = []
+    df_assess["supporting_evidence"] = df_assess["supporting_evidence"].apply(lambda row: ast.literal_eval(row))
+    print(type(df_assess['supporting_evidence'].iloc[0]))
+    df_assess["contradicting_evidence"] = df_assess["contradicting_evidence"].apply(lambda row: ast.literal_eval(row))
+    print(df_assess.dtypes)
+    for _, row in df_assess.iterrows():
+        query = f'Question: {row["question"]} Answer: {row["answer"]}'
+        if isinstance(row["supporting_evidence"], list):
+            for evidence in row["supporting_evidence"]:
+                if isinstance(evidence, dict):
+                    q_text = evidence.get("Q", "")
+                    a_text = evidence.get("A", "")
+                    formatted_evidence = f'Question: {q_text} Answer: {a_text}'.strip()
+                    relevant_texts.append(formatted_evidence)
+        if isinstance(row["contradicting_evidence"], list):
+            for evidence in row["contradicting_evidence"]:
+                if isinstance(evidence, dict):
+                    q_text = evidence.get("Q", "")
+                    a_text = evidence.get("A", "")
+                    formatted_evidence = f'Question: {q_text} Answer: {a_text}'.strip()
+                    relevant_texts.append(formatted_evidence)
+        row["cred_prediction"], row["p_at_k"], row["r_at_k"] = run_program(query, relevant_texts, row["witness_id"])
+        
+    # run_program()
+
+
