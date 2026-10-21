@@ -57,13 +57,19 @@ class ModelBundle:
         self.model.eval()
 
     def predict_proba(self, claim, evidence_texts):
+        """Class probabilities for (claim, evidence) pairs with one fixed claim, shape (n, num_classes)."""
+        evidence_texts = [str(t) for t in evidence_texts]
+        return self.predict_pairs([claim] * len(evidence_texts), evidence_texts)
+
+    def predict_pairs(self, claims, evidence_texts):
         """Class probabilities for (claim, evidence) pairs, shape (n, num_classes)."""
+        claims = [str(c) for c in claims]
         evidence_texts = [str(t) for t in evidence_texts]
         out = []
         for start in range(0, len(evidence_texts), BATCH_SIZE):
             batch = evidence_texts[start:start + BATCH_SIZE]
             enc = self.tokenizer(
-                [claim] * len(batch), batch,
+                claims[start:start + BATCH_SIZE], batch,
                 add_special_tokens=True,
                 padding=True,  # dynamic padding; pipeline pads to 512, which is identical in effect
                 truncation=True,
@@ -202,17 +208,61 @@ def explain_evidence_level(bundle, claim, items_with_labels, explain_class=None,
     }
 
 
+def explain_claim_tokens(bundle, claim, evidence_text, max_evals=500, explain_class=None):
+    """
+    Token-level SHAP on the *claim* for the credibility model, with the evidence text held fixed.
+    Shows which words of the claim drive the verdict (the evidence-level explanation shows the
+    evidence side). Like explain_pair, the masker rebuilds the claim with whitespace collapsed, so
+    base_value + sum(shap) is exact against the collapsed claim; additivity_gap reports the
+    difference vs the original claim.
+    """
+    claim = str(claim)
+    probs = bundle.predict_pairs([claim], [evidence_text])[0]
+    predicted_idx = int(np.argmax(probs))
+    if explain_class is None:
+        class_idx = predicted_idx
+    elif isinstance(explain_class, str):
+        class_idx = {v: k for k, v in bundle.id2label.items()}[explain_class]
+    else:
+        class_idx = int(explain_class)
+
+    explainer = shap.Explainer(
+        lambda texts: bundle.predict_pairs(list(texts), [evidence_text] * len(texts)),
+        shap.maskers.Text(bundle.tokenizer),
+        output_names=[bundle.id2label[i] for i in range(len(bundle.id2label))],
+    )
+    exp = explainer([claim], max_evals=max_evals)
+    values = exp.values[0][:, class_idx]
+    base_value = float(exp.base_values[0][class_idx])
+    output_value = float(base_value + values.sum())
+
+    return {
+        "claim": claim,
+        "evidence": evidence_text,
+        "predicted_label": bundle.id2label[predicted_idx],
+        "probabilities": {bundle.id2label[i]: float(p) for i, p in enumerate(probs)},
+        "explained_label": bundle.id2label[class_idx],
+        "base_value": base_value,  # model output with every claim word masked
+        "output_value": output_value,
+        "additivity_gap": abs(output_value - float(probs[class_idx])),
+        "tokens": [{"token": t, "shap": float(v)} for t, v in zip(list(exp.data[0]), values)],
+    }
+
+
 def shap_explain(claim, evidence_items, models=None, max_evals=500, explain_class=None, device="cpu",
-                 token_level_credibility=True):
+                 token_level_credibility=True, claim_level_credibility=False):
     """
     claim: the 'Question: ... Answer: ...' string being assessed.
     evidence_items: list of retrieved evidence strings (same format).
     models: result of load_models(); loaded on demand if omitted (pass it in for repeated calls).
-    token_level_credibility: also run the (slow, noisy) token-level credibility explanation.
+    token_level_credibility: also run the (slow, noisy) token-level credibility explanation of the evidence.
+    claim_level_credibility: also explain the claim's own words for the credibility model (off by
+        default: slow, and on the real sample rows each claim word moved the verdict by under 0.02).
 
     Returns {"claim", "nli": [per-evidence token-level explanation + relationship],
-             "credibility": token-level explanation or None (also None if disabled),
+             "credibility": token-level explanation of the evidence text or None (also None if disabled),
              "credibility_evidence_level": per-statement explanation or None,
+             "credibility_claim_tokens": token-level explanation of the claim or None (also None if disabled),
              "abstained": bool}.
     """
     models = models or load_models(device)
@@ -227,12 +277,17 @@ def shap_explain(claim, evidence_items, models=None, max_evals=500, explain_clas
     evidence_text, n_evidence = build_credibility_evidence(labelled)
     credibility = None
     credibility_evidence_level = None
+    credibility_claim_tokens = None
     if n_evidence >= MIN_EVIDENCE_FOR_CREDIBILITY:
         if token_level_credibility:
             credibility = explain_pair(models["cred"], claim, evidence_text, max_evals, explain_class)
         credibility_evidence_level = explain_evidence_level(
             models["cred"], claim, labelled, explain_class, max_evals
         )
+        if claim_level_credibility:
+            credibility_claim_tokens = explain_claim_tokens(
+                models["cred"], claim, evidence_text, max_evals, explain_class
+            )
         abstained = False
     else:
         abstained = True
@@ -242,6 +297,7 @@ def shap_explain(claim, evidence_items, models=None, max_evals=500, explain_clas
         "nli": nli_results,
         "credibility": credibility,
         "credibility_evidence_level": credibility_evidence_level,
+        "credibility_claim_tokens": credibility_claim_tokens,
         "abstained": abstained,
     }
 

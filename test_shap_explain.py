@@ -99,6 +99,23 @@ def check_evidence_level(bundle):
     return ok
 
 
+def check_claim_level(bundle):
+    """Claim-token SHAP: exact against the whitespace-collapsed claim, and the same label as the pipeline."""
+    result = se.explain_claim_tokens(bundle, CLAIM, CRED_EVIDENCE, max_evals=200)
+    json.dumps(result)
+    cls = {v: k for k, v in bundle.id2label.items()}[result["explained_label"]]
+    collapsed = float(bundle.predict_pairs([" ".join(CLAIM.split())], [CRED_EVIDENCE])[0][cls])
+    gap = abs(result["output_value"] - collapsed)
+    ok_add = gap < 1e-3 and result["additivity_gap"] < 0.02
+    ok_label = pipeline_style_label(bundle, CLAIM, CRED_EVIDENCE) == result["predicted_label"]
+    top = sorted(result["tokens"], key=lambda t: abs(t["shap"]), reverse=True)[:5]
+    print(f"[cred claim tokens] predicted={result['predicted_label']} base={result['base_value']:.2f} "
+          f"gap vs collapsed claim={gap:.2e}, vs original={result['additivity_gap']:.2e} -> "
+          f"{'OK' if ok_add and ok_label else 'FAIL'}")
+    print(f"  top claim tokens: {[(t['token'].strip(), round(t['shap'], 3)) for t in top]}")
+    return ok_add and ok_label
+
+
 if __name__ == "__main__":
     models = se.load_models("cpu")
     results = [
@@ -107,6 +124,7 @@ if __name__ == "__main__":
     ]
 
     results.append(check_evidence_level(models["cred"]))
+    results.append(check_claim_level(models["cred"]))
 
     abstain = se.shap_explain(CLAIM, [], models=models, max_evals=100)
     json.dumps(abstain)
