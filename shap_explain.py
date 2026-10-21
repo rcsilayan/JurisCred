@@ -67,15 +67,16 @@ class ModelBundle:
 
     def predict_pairs(self, claims, evidence_texts):
         """Class probabilities for (claim, evidence) pairs, shape (n, num_classes)."""
-        claims = [str(c) for c in claims]
-        evidence_texts = [str(t) for t in evidence_texts]
+        # strip like JurisCred_architecture.classify_*: a trailing newline alone can flip a near-tie
+        claims = [str(c).strip() for c in claims]
+        evidence_texts = [str(t).strip() for t in evidence_texts]
         out = []
         for start in range(0, len(evidence_texts), BATCH_SIZE):
             batch = evidence_texts[start:start + BATCH_SIZE]
             enc = self.tokenizer(
                 claims[start:start + BATCH_SIZE], batch,
                 add_special_tokens=True,
-                padding=True,  # dynamic padding; pipeline pads to 512, which is identical in effect
+                padding=True,  # dynamic padding; the pipeline pads to 512 (same result up to float noise)
                 truncation=True,
                 max_length=MAX_LENGTH,
                 return_tensors="pt",
@@ -85,6 +86,16 @@ class ModelBundle:
                 logits = self.model(**enc).logits
             out.append(torch.softmax(logits, dim=-1).cpu().numpy())
         return np.concatenate(out, axis=0)
+
+
+def word_masker(bundle):
+    """
+    SHAP text masker over whitespace-delimited words. SHAP's default tokenizer-based masker decodes
+    byte-level BPE pieces and corrupts multi-byte characters (the peso sign came back as three
+    peso signs), so it explained a different text than the model was given. Splitting on
+    whitespace rebuilds the text exactly, and the scores are per readable word.
+    """
+    return shap.maskers.Text(r"\s+", mask_token=bundle.tokenizer.mask_token)
 
 
 def load_models(device="cpu"):
@@ -113,10 +124,9 @@ def explain_pair(bundle, claim, evidence_text, max_evals=500, explain_class=None
     else:
         class_idx = int(explain_class)
 
-    masker = shap.maskers.Text(bundle.tokenizer)
     explainer = shap.Explainer(
         lambda texts: bundle.predict_proba(claim, list(texts)),
-        masker,
+        word_masker(bundle),
         output_names=[bundle.id2label[i] for i in range(len(bundle.id2label))],
     )
     exp = explainer([evidence_text], max_evals=max_evals)
@@ -138,7 +148,7 @@ def explain_pair(bundle, claim, evidence_text, max_evals=500, explain_class=None
         # newlines collapsed to spaces; the gap below is that difference vs. the original text.
         "output_value": output_value,
         "additivity_gap": abs(output_value - explained_prob),
-        "tokens": [{"token": t, "shap": float(v)} for t, v in zip(tokens, values)],
+        "tokens": [{"token": t.strip(), "shap": float(v)} for t, v in zip(tokens, values)],
     }
 
 
@@ -232,7 +242,7 @@ def explain_claim_tokens(bundle, claim, evidence_text, max_evals=500, explain_cl
 
     explainer = shap.Explainer(
         lambda texts: bundle.predict_pairs(list(texts), [evidence_text] * len(texts)),
-        shap.maskers.Text(bundle.tokenizer),
+        word_masker(bundle),
         output_names=[bundle.id2label[i] for i in range(len(bundle.id2label))],
     )
     exp = explainer([claim], max_evals=max_evals)
@@ -249,7 +259,7 @@ def explain_claim_tokens(bundle, claim, evidence_text, max_evals=500, explain_cl
         "base_value": base_value,  # model output with every claim word masked
         "output_value": output_value,
         "additivity_gap": abs(output_value - float(probs[class_idx])),
-        "tokens": [{"token": t, "shap": float(v)} for t, v in zip(list(exp.data[0]), values)],
+        "tokens": [{"token": t.strip(), "shap": float(v)} for t, v in zip(list(exp.data[0]), values)],
     }
 
 

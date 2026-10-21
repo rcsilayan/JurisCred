@@ -116,6 +116,17 @@ def check_claim_level(bundle):
     return ok_add and ok_label
 
 
+def check_multibyte(bundle):
+    """Multi-byte characters (the peso sign) must survive SHAP's text rebuild: gap must be ~0."""
+    evidence = "Question: Who withdrew the ₱30,000 on August 12 shown in Exhibit D? Answer: I did, sir."
+    result = se.explain_pair(bundle, CLAIM, evidence, max_evals=100)
+    json.dumps(result)
+    ok = result["additivity_gap"] < 1e-6 and any("₱" in t["token"] for t in result["tokens"])
+    print(f"[multi-byte text] additivity gap={result['additivity_gap']:.2e}, "
+          f"peso sign kept in tokens={any(chr(0x20b1) in t['token'] for t in result['tokens'])} -> {'OK' if ok else 'FAIL'}")
+    return ok
+
+
 if __name__ == "__main__":
     models = se.load_models("cpu")
     results = [
@@ -123,6 +134,7 @@ if __name__ == "__main__":
         check("cred", models["cred"], CLAIM, CRED_EVIDENCE, max_evals=300),
     ]
 
+    results.append(check_multibyte(models["nli"]))
     results.append(check_evidence_level(models["cred"]))
     results.append(check_claim_level(models["cred"]))
 

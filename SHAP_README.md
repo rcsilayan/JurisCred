@@ -91,9 +91,18 @@ Reading a score: `base_value + sum(shap) = output_value`, the model's probabilit
   per-statement explanation is the main one and the claim-token one is off by default.
 - **Abstain rule** matches the pipeline: the credibility model runs only if at least one item is
   labelled support or contradict.
-- **Whitespace:** SHAP's text masker rebuilds text with newlines collapsed to spaces. Token-level
-  results add up exactly against the collapsed text; `additivity_gap` reports the difference to the
-  original text (about 0.01 or less in the tests). Evidence-level results have no such gap.
+- **Tokens are whitespace-delimited words** (`"March."`, `"Question:"`), not model sub-word pieces.
+  SHAP's default tokenizer-based masker rebuilt the peso sign as three peso signs, so it explained a
+  slightly different text than the model saw; splitting on whitespace avoids that.
+- **Inputs are stripped** before they reach the model, like `classify_relationship` and
+  `classify_credibility` do. A trailing newline alone can flip a near 50/50 verdict.
+- **Whitespace:** for the credibility evidence text (which has newlines) SHAP's masker rebuilds the
+  text with newlines turned into spaces, so token-level results add up exactly only against that
+  collapsed text; `additivity_gap` reports the difference to the original (about 0.01 or less).
+  NLI items and the evidence-level explanation have no such gap.
+- **Near ties:** the verdict can differ from the pipeline's when the model is within about 0.01 of
+  50/50, because padding to 512 (pipeline) and padding to the batch (here) give float-level
+  differences.
 - **Speed:** about 30 to 60 seconds per row on CPU, mostly the NLI token explanations. Do not run it
   over every row of a large spreadsheet by default.
 - Most retrieved items are labelled `support` (about 79% in `pipeline_assessment.xlsx`), so many rows
