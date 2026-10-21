@@ -1,13 +1,17 @@
 """
-Token-level SHAP explanations for the JurisCred NLI (relationship) and
-credibility models.
+SHAP explanations for the JurisCred NLI (relationship) and credibility models.
 
 Standalone on purpose: it does not import JurisCred_architecture.py (which
 loads the embedding model and forces HF offline mode at import time). The
 label maps and the 512-token claim/evidence pair encoding mirror that file so
 the explanations describe the same models the pipeline runs.
 
-The claim is held fixed and SHAP masks tokens of the evidence text only.
+Three explanations, all returned by shap_explain():
+  - NLI, per evidence item: token-level SHAP on the evidence (claim held fixed)
+  - credibility, per evidence statement: which retrieved statements drove the verdict (main one)
+  - credibility, token-level on the evidence text or on the claim (both optional)
+
+Usage, the output format, which model folders to use and known quirks: see SHAP_README.md.
 """
 import json
 import os

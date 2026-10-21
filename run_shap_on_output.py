@@ -1,0 +1,92 @@
+"""
+Run SHAP explanations on rows of the pipeline's output spreadsheet (pipeline_assessment.xlsx).
+
+It reads the question, the answer and the saved `NLI` column (the retrieved evidence), so it needs
+neither the FAISS indexes nor any change to JurisCred_architecture.py. See SHAP_README.md.
+
+Examples:
+  python run_shap_on_output.py --n 6                  # 6 random rows
+  python run_shap_on_output.py --only-wrong --n 10    # rows where the pipeline's verdict was wrong
+  python run_shap_on_output.py --index 261 991        # specific rows (spreadsheet row numbers)
+  python run_shap_on_output.py --n 3 --top 8          # keep only the 8 strongest tokens per list
+"""
+import argparse
+import ast
+import json
+import time
+
+import pandas as pd
+
+import shap_explain as se
+
+parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+parser.add_argument("--input", default="excel/pipeline_assessment.xlsx", help="pipeline output spreadsheet")
+parser.add_argument("--out", default="excel/shap_output.json", help="where to write the JSON")
+parser.add_argument("--n", type=int, default=6, help="number of rows to explain (random sample)")
+parser.add_argument("--seed", type=int, default=0, help="seed for the random sample")
+parser.add_argument("--only-wrong", action="store_true",
+                    help="only rows where the pipeline's cred_prediction differs from credibility_label")
+parser.add_argument("--index", type=int, nargs="+", help="explain these spreadsheet row numbers instead of sampling")
+parser.add_argument("--max-evals", type=int, default=150, help="SHAP evaluation budget per explanation")
+parser.add_argument("--token-credibility", action="store_true",
+                    help="also run the slow token-level explanation of the credibility evidence text")
+parser.add_argument("--claim-tokens", action="store_true", help="also explain the claim's words (credibility model)")
+parser.add_argument("--top", type=int, default=None, help="keep only the N strongest tokens in each token list")
+parser.add_argument("--device", default="cpu", help="cpu, cuda or mps")
+args = parser.parse_args()
+
+
+def trim_tokens(explanation, top):
+    """Keep the `top` tokens with the largest |shap| (in their original order) to shrink the JSON."""
+    if not explanation or not top or not explanation.get("tokens"):
+        return
+    tokens = explanation["tokens"]
+    keep = {id(t) for t in sorted(tokens, key=lambda t: abs(t["shap"]), reverse=True)[:top]}
+    explanation["tokens"] = [t for t in tokens if id(t) in keep]
+
+
+df = pd.read_excel(args.input)
+df = df.dropna(subset=["NLI"])
+if args.index:
+    df = df.loc[args.index]
+else:
+    if args.only_wrong:
+        wrong = df.cred_prediction.notna() & (
+            df.cred_prediction != df.credibility_label.map({1: "CREDIBLE", 0: "NON_CREDIBLE"}))
+        df = df[wrong]
+    df = df.sample(min(args.n, len(df)), random_state=args.seed)
+
+models = se.load_models(args.device)
+records, agree = [], 0
+for idx, row in df.iterrows():
+    claim = f"Question: {row.question} Answer: {row.answer}".strip()
+    items = ast.literal_eval(row.NLI)
+    t0 = time.time()
+    out = se.shap_explain(
+        claim, [e["evidence"] for e in items], models=models, max_evals=args.max_evals,
+        token_level_credibility=args.token_credibility, claim_level_credibility=args.claim_tokens,
+    )
+    for r in out["nli"]:
+        trim_tokens(r, args.top)
+    trim_tokens(out["credibility"], args.top)
+    trim_tokens(out["credibility_claim_tokens"], args.top)
+
+    evidence_level = out["credibility_evidence_level"]
+    mine = evidence_level["predicted_label"] if evidence_level else None
+    his = row.cred_prediction if pd.notna(row.cred_prediction) else None
+    agree += mine == his
+    print(f"row {idx}: true={'CREDIBLE' if row.credibility_label == 1 else 'NON_CREDIBLE'} "
+          f"pipeline={his} shap-run={mine} ({time.time() - t0:.0f}s)")
+    records.append({
+        "row": int(idx),
+        "true_label": "CREDIBLE" if row.credibility_label == 1 else "NON_CREDIBLE",
+        "pipeline_prediction": his,
+        "pipeline_relationships": [e["relationship"] for e in items],
+        "explanation": out,
+    })
+
+with open(args.out, "w", encoding="utf-8") as f:
+    json.dump(records, f, ensure_ascii=False, indent=2)
+print(f"\nWrote {len(records)} rows to {args.out}; the models agree with the pipeline's verdict on "
+      f"{agree}/{len(records)}. If that is far below 100%, the models in models/ are not the ones "
+      f"that produced {args.input} (see SHAP_README.md).")

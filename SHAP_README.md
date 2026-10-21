@@ -1,0 +1,106 @@
+# SHAP explanations for JurisCred
+
+Explains why the two JurisCred models gave their answer on a claim and its retrieved evidence. It is
+standalone: it does not import or change `JurisCred_architecture.py`.
+
+| File | What it is |
+|---|---|
+| `shap_explain.py` | The module. `shap_explain(claim, evidence_items)` returns the explanation as a JSON-ready dict. |
+| `run_shap_on_output.py` | Runs it on rows of the pipeline's output spreadsheet and writes a JSON file. |
+| `test_shap_explain.py` | Checks the maths (see "Checks" below). |
+
+## Setup
+
+```
+python3 -m venv venv && source venv/bin/activate
+pip install torch transformers shap numpy pandas openpyxl python-dotenv
+```
+
+Tested with torch 2.14.1, transformers 5.20.2 and shap 0.54.1 (the pinned `shap==0.51.0` in
+`requirements.txt` was not tested).
+
+### Models (important)
+
+The explanations describe whatever weights are in these folders, so they must be the runs that
+produced the output being explained:
+
+| Folder | Drive run |
+|---|---|
+| `models/NLI_Model` | `NLI_Model/Model/_colab_34_cd0.20_wd0.05_hd0.15_acc0.71_mf0.69` (the one ending `acc0.71`; another `_colab_34` ends `acc0.39`) |
+| `models/Credibility_Model` | `Cred_Model/Model/_fullaggro_colab_Cred_30_cd0.30_wd0.05_hd0.30_acc0.81_mf0.63` |
+
+Each folder needs `config.json`, `model.safetensors` and the tokenizer files. To use other folders, set
+`NLI_MODEL_PATH` and `CRED_MODEL_PATH` (environment or `.env`). With the runs above, the models
+reproduced the saved NLI labels and credibility verdicts in `pipeline_assessment.xlsx` on every row
+checked (1,000 evidence items and 200 rows).
+
+## Use
+
+```python
+import shap_explain as se
+models = se.load_models("cpu")          # load once, reuse
+out = se.shap_explain(
+    "Question: ... Answer: ...",        # the claim
+    ["Question: ... Answer: ...", ...], # retrieved evidence, same format
+    models=models,
+)
+```
+
+Options: `max_evals` (SHAP budget, default 500; higher is slower and steadier), `explain_class`
+(default: the predicted class; or a label name/index), `token_level_credibility` (default True; slow,
+noisy), `claim_level_credibility` (default False).
+
+From a spreadsheet:
+
+```
+python run_shap_on_output.py --n 6                 # 6 random rows of excel/pipeline_assessment.xlsx
+python run_shap_on_output.py --only-wrong --n 10   # rows the pipeline got wrong
+python run_shap_on_output.py --help
+```
+
+## Output
+
+```
+{
+  "claim": str,
+  "nli": [   # one per evidence item, token-level
+    {"evidence": str, "relationship": "support|contradict|nei", "predicted_label": ...,
+     "probabilities": {"support": p, "contradict": p, "nei": p},
+     "explained_label": ..., "base_value": float, "output_value": float, "additivity_gap": float,
+     "tokens": [{"token": str, "shap": float}, ...]}
+  ],
+  "credibility_evidence_level": {   # which evidence statements drove the verdict (the main one)
+     "predicted_label": "CREDIBLE|NON_CREDIBLE", "probabilities": {...}, "explained_label": ...,
+     "base_value": float,   # model output with no evidence at all
+     "output_value": float,
+     "items": [{"evidence": str, "relationship": "support|contradict", "shap": float}, ...]
+  },
+  "credibility": {...} | null,               # token-level on the evidence text (if enabled)
+  "credibility_claim_tokens": {...} | null,  # token-level on the claim (if enabled)
+  "abstained": bool    # true when no evidence was labelled support/contradict (no credibility result)
+}
+```
+
+Reading a score: `base_value + sum(shap) = output_value`, the model's probability of
+`explained_label`. A positive `shap` pushes toward that label, a negative one away from it.
+
+## Things to know
+
+- **Evidence matters, claim words barely do.** On sample rows the evidence moved the credibility
+  probability by up to about 0.3, while single claim words moved it by under 0.02. That is why the
+  per-statement explanation is the main one and the claim-token one is off by default.
+- **Abstain rule** matches the pipeline: the credibility model runs only if at least one item is
+  labelled support or contradict.
+- **Whitespace:** SHAP's text masker rebuilds text with newlines collapsed to spaces. Token-level
+  results add up exactly against the collapsed text; `additivity_gap` reports the difference to the
+  original text (about 0.01 or less in the tests). Evidence-level results have no such gap.
+- **Speed:** about 30 to 60 seconds per row on CPU, mostly the NLI token explanations. Do not run it
+  over every row of a large spreadsheet by default.
+- Most retrieved items are labelled `support` (about 79% in `pipeline_assessment.xlsx`), so many rows
+  look alike.
+
+## Checks
+
+`python test_shap_explain.py` verifies, on small examples: SHAP scores add up to the model output;
+evidence-level scores equal brute-force Shapley values; labels match the pipeline's own
+tokenisation and argmax; the output is JSON-serialisable; the abstain path works.
