@@ -21,9 +21,13 @@ load_dotenv()
 os.environ["HF_HUB_OFFLINE"] = "1"
 MODEL_NAME = 'sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2'
 EMBED_MODEL = SentenceTransformer(MODEL_NAME, device='cpu')
+
+"""
 NLI_MODEL_NAME = 'RCSCode/JurisCred_NLI_model'
 CRED_MODEL_NAME = 'RCSCode/JurisCred_Cred_model'
 HF_KEY = os.getenv('HF_KEY')
+"""
+
 
 def get_device(preference="cuda"):
     if preference:
@@ -139,19 +143,21 @@ def tokenize_inputs(seq1, seq2, tokenizer):
     )
     return inputs
 
-def init_NLI_model(device):
+def init_models(device):
     """
     Seperate model initialization to avoid retrieving the model from HF for each evidence
     """
-    model = AutoModelForSequenceClassification.from_pretrained(NLI_MODEL_NAME, token=HF_KEY)
-    model.to(device)
-    return model
+    NLI_model = AutoModelForSequenceClassification.from_pretrained("models/NLI_Model").to(device)
+    Cred_model = AutoModelForSequenceClassification.from_pretrained("models/Credibility_Model").to(device)
+    NLI_tokenizer = AutoTokenizer.from_pretrained("models/NLI_Model")
+    Cred_tokenizer = AutoTokenizer.from_pretrained("models/Credibility_Model")
+    return NLI_model, NLI_tokenizer, Cred_model, Cred_tokenizer
 
-def classify_relationship(claim, evidence, device, model):
+def classify_relationship(claim, evidence, device, model, tokenizer):
     """
     classify relationship of target text and retrieved text
     """
-    tokenizer = AutoTokenizer.from_pretrained(NLI_MODEL_NAME, token=HF_KEY)
+    
     inputs = tokenize_inputs(claim.strip(), evidence.strip(), tokenizer)
     input_ids = inputs['input_ids'].to(device)
     attention_mask = inputs['attention_mask'].to(device)
@@ -164,13 +170,10 @@ def classify_relationship(claim, evidence, device, model):
     predicted_label = nli_id2label.get(predicted_class_id, f"Unknown ({predicted_class_id})")
     return predicted_label
 
-def classify_credibility(claim, evidences, device):
+def classify_credibility(claim, evidences, device, model, tokenizer):
     """
     classify credibility of target text and retrieved text
     """
-    tokenizer = AutoTokenizer.from_pretrained(CRED_MODEL_NAME, token=HF_KEY)
-    model = AutoModelForSequenceClassification.from_pretrained(CRED_MODEL_NAME, token=HF_KEY)
-    model.to(device)
     inputs = tokenize_inputs(claim.strip(), evidences.strip(), tokenizer)
     input_ids = inputs['input_ids'].to(device)
     attention_mask = inputs['attention_mask'].to(device)
@@ -190,7 +193,7 @@ def shap_explain():
     # TODO implement the SHAP explanation logic
     pass
 
-def run_program(query, relevant_texts, witness_id, k=5):
+def run_program(query, relevant_texts, witness_id, NLI_model, NLI_tokenizer, Cred_model, Cred_tokenizer, k=5):
     # Get or create knowledge base from document
     if witness_id == 1:
         doc_path = "Docs/NOVEMBER-28-2019-TESTIMONY-OF-ROEL-SAMONTE.docx"
@@ -235,10 +238,13 @@ def run_program(query, relevant_texts, witness_id, k=5):
     df["claim"] = search_query
 
     # Start NLI
-    device = get_device()
-    model = init_NLI_model(device)
-    df["Relationship"] = df.apply(lambda row: classify_relationship(row["claim"], row["evidence"], device, model), axis=1)
-
+    df["Relationship"] = df.apply(lambda row: classify_relationship(row["claim"], row["evidence"], device, NLI_model, NLI_tokenizer), axis=1)
+    evidence_dict = {}
+    evidence_list = []
+    for _, row in df.iterrows():
+        evidence_dict["evidence"] = row["evidence"]
+        evidence_dict["relationship"] = row["Relationship"]
+        evidence_list.append(evidence_dict)
     # Start Credibility Assessment
     supporting_statements = "Supporting evidence:\n"
     contradict_statements = "Contradicting evidence:\n"
@@ -251,22 +257,24 @@ def run_program(query, relevant_texts, witness_id, k=5):
             contradict_statements = contradict_statements + row["evidence"].strip() + "\n"
             num_of_evidence += 1
     evidences = supporting_statements + contradict_statements
-    if num_of_evidence > 1:
-        credibility = classify_credibility(search_query, evidences, device)
+    if num_of_evidence > 0:
+        credibility = classify_credibility(search_query, evidences, device, Cred_model, Cred_tokenizer)
     else:
         print("No relevant evidence is passed to the credibility classifier, model will abstain from classifying")
-        return None, precision_at_k, recall_at_k
+        return None, precision_at_k, recall_at_k, evidence_list
     print(f"Claim: {search_query} | Credibility: {credibility}")
-    return credibility, precision_at_k, recall_at_k
+    return credibility, precision_at_k, recall_at_k, evidence_list
 
 if __name__ == "__main__":
     df_assess = pd.read_excel('excel/assess_pipeline.xlsx')
-    relevant_texts = []
     df_assess["supporting_evidence"] = df_assess["supporting_evidence"].apply(lambda row: ast.literal_eval(row))
-    print(type(df_assess['supporting_evidence'].iloc[0]))
     df_assess["contradicting_evidence"] = df_assess["contradicting_evidence"].apply(lambda row: ast.literal_eval(row))
-    print(df_assess.dtypes)
-    for _, row in df_assess.iterrows():
+    device = get_device()
+    for cols in ('cred_prediction', 'p_at_k', 'r_at_k', 'NLI'):
+        df_assess[cols] = None
+    NLI_model, NLI_tokenizer, Cred_model, Cred_tokenizer = init_models(device)
+    for idx, row in df_assess.iterrows():
+        relevant_texts = []
         query = f'Question: {row["question"]} Answer: {row["answer"]}'
         if isinstance(row["supporting_evidence"], list):
             for evidence in row["supporting_evidence"]:
@@ -282,8 +290,11 @@ if __name__ == "__main__":
                     a_text = evidence.get("A", "")
                     formatted_evidence = f'Question: {q_text} Answer: {a_text}'.strip()
                     relevant_texts.append(formatted_evidence)
-        row["cred_prediction"], row["p_at_k"], row["r_at_k"] = run_program(query, relevant_texts, row["witness_id"])
-        
-    # run_program()
+        pred, p_at_k, r_at_k, evidence_dict = run_program(query, relevant_texts, row["witness_id"], NLI_model, NLI_tokenizer, Cred_model, Cred_tokenizer)
+        df_assess.at[idx, "cred_prediction"] = pred
+        df_assess.at[idx, "p_at_k"] = p_at_k
+        df_assess.at[idx, "r_at_k"] = r_at_k
+        df_assess.at[idx, "NLI"] = evidence_dict
+    df_assess.to_excel("assessment.xlsx", index=False)
 
 
