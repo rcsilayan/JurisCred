@@ -1,0 +1,75 @@
+"""
+Smoke test for shap_explain.py. Run with: python test_shap_explain.py
+
+Checks, per model:
+  1. SHAP additivity: base_value + sum(token SHAP) == model probability of the explained class.
+  2. Agreement with the pipeline's own method (pad to max_length=512, argmax) on the predicted label.
+  3. The result is JSON-serialisable.
+Also exercises the abstain path (fewer than 2 support/contradict items).
+"""
+import json
+
+import torch
+
+import shap_explain as se
+
+CLAIM = "Question: Mr. Witness, is he still your driver? Answer: Yes, your honor"
+EVIDENCE = [
+    "Question: Who drove the tricycle that day? Answer: My driver did.",
+    "Question: Did you hire him? Answer: Yes, I hired him last year.",
+]
+CRED_EVIDENCE = (
+    "Supporting evidence:\n"
+    "Question: Who drove the tricycle that day? Answer: My driver did.\n"
+    "Contradicting evidence:\n"
+    "Question: Did you fire him? Answer: Yes, I let him go in March.\n"
+)
+
+
+def pipeline_style_label(bundle, claim, evidence):
+    """Mirror JurisCred_architecture.tokenize_inputs + argmax (pad to 512)."""
+    enc = bundle.tokenizer(
+        claim.strip(), evidence.strip(),
+        add_special_tokens=True, return_attention_mask=True,
+        padding="max_length", truncation=True, max_length=se.MAX_LENGTH, return_tensors="pt",
+    )
+    with torch.no_grad():
+        logits = bundle.model(
+            enc["input_ids"].to(bundle.device), attention_mask=enc["attention_mask"].to(bundle.device)
+        ).logits
+    return bundle.id2label[int(torch.argmax(logits, dim=1))]
+
+
+def check(name, bundle, claim, evidence, max_evals):
+    result = se.explain_pair(bundle, claim, evidence, max_evals=max_evals)
+    json.dumps(result)  # must serialise
+    # SHAP's masker rebuilds the text with whitespace collapsed, so base + sum(shap) must equal the
+    # model output on that collapsed text exactly; the gap to the original text is reported, not failed.
+    class_idx = {v: k for k, v in bundle.id2label.items()}[result["explained_label"]]
+    collapsed_prob = float(bundle.predict_proba(claim, [" ".join(evidence.split())])[0][class_idx])
+    gap = abs(result["output_value"] - collapsed_prob)
+    pipeline_label = pipeline_style_label(bundle, claim, evidence)
+    ok_add = gap < 1e-3 and result["additivity_gap"] < 0.02
+    ok_label = pipeline_label == result["predicted_label"]
+    top = sorted(result["tokens"], key=lambda t: abs(t["shap"]), reverse=True)[:5]
+    print(f"[{name}] predicted={result['predicted_label']} probs={result['probabilities']}")
+    print(f"  additivity gap vs collapsed text={gap:.2e}, vs original text={result['additivity_gap']:.2e} -> {'OK' if ok_add else 'FAIL'}")
+    print(f"  pipeline label={pipeline_label} -> {'OK' if ok_label else 'FAIL'}")
+    print(f"  top tokens: {[(t['token'], round(t['shap'], 3)) for t in top]}")
+    return ok_add and ok_label
+
+
+if __name__ == "__main__":
+    models = se.load_models("cpu")
+    results = [
+        check("nli", models["nli"], CLAIM, EVIDENCE[0], max_evals=200),
+        check("cred", models["cred"], CLAIM, CRED_EVIDENCE, max_evals=300),
+    ]
+
+    abstain = se.shap_explain(CLAIM, [], models=models, max_evals=100)
+    json.dumps(abstain)
+    ok_abstain = abstain["abstained"] and abstain["credibility"] is None
+    print(f"[abstain] no evidence -> abstained={abstain['abstained']} -> {'OK' if ok_abstain else 'FAIL'}")
+    results.append(ok_abstain)
+
+    print("\nALL PASSED" if all(results) else "\nSOME CHECKS FAILED")
