@@ -53,6 +53,14 @@ class ModelBundle:
     """A tokenizer + classifier pair with a probability function SHAP can call."""
 
     def __init__(self, path, id2label, device):
+        # transformers treats a missing local folder as a Hugging Face repo id and fails with a
+        # confusing "Repo id must use alphanumeric chars" error, so check the folder first
+        if not (Path(path) / "config.json").is_file():
+            raise FileNotFoundError(
+                f"Model folder not found or incomplete: {path} (needs config.json, model.safetensors "
+                "and the tokenizer files). Put the model in models/NLI_Model and "
+                "models/Credibility_Model, or set NLI_MODEL_PATH / CRED_MODEL_PATH. See SHAP_README.md."
+            )
         self.path = path
         self.id2label = id2label
         self.device = device
