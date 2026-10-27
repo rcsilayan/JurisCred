@@ -46,15 +46,18 @@ out = se.shap_explain(
 )
 ```
 
-Options: `max_evals` (SHAP budget, default 500; higher is slower and steadier), `explain_class`
-(default: the predicted class; or a label name/index), `token_level_credibility` (default True; slow,
-noisy), `claim_level_credibility` (default False).
+Options: `unit` (`"sentence"`, the default, or `"word"`: the pieces the NLI, credibility-text and claim
+explanations are scored in), `explain_class` (default: the predicted class; or a label name/index),
+`token_level_credibility` (default True: also explain the combined credibility evidence text),
+`claim_level_credibility` (default False), `max_evals` (SHAP budget for word level, or for more than
+10 sentences; default 500).
 
 From a spreadsheet:
 
 ```
 python run_shap_on_output.py --n 6                 # 6 random rows of excel/pipeline_assessment.xlsx
 python run_shap_on_output.py --only-wrong --n 10   # rows the pipeline got wrong
+python run_shap_on_output.py --n 3 --unit word     # score words instead of sentences
 python run_shap_on_output.py --help
 ```
 
@@ -63,11 +66,13 @@ python run_shap_on_output.py --help
 ```
 {
   "claim": str,
-  "nli": [   # one per evidence item, token-level
+  "nli": [   # one per evidence item: which sentences (or words) of it drove the NLI label
     {"evidence": str, "relationship": "support|contradict|nei", "predicted_label": ...,
      "probabilities": {"support": p, "contradict": p, "nei": p},
-     "explained_label": ..., "base_value": float, "output_value": float, "additivity_gap": float,
-     "tokens": [{"token": str, "shap": float}, ...]}
+     "explained_label": ..., "unit": "sentence|word",
+     "base_value": float,   # model output with the whole evidence text masked
+     "output_value": float, "additivity_gap": float,
+     "segments": [{"text": str, "shap": float}, ...]}   # sentences, or words with unit="word"
   ],
   "credibility_evidence_level": {   # which evidence statements drove the verdict (the main one)
      "predicted_label": "CREDIBLE|NON_CREDIBLE", "probabilities": {...}, "explained_label": ...,
@@ -75,8 +80,8 @@ python run_shap_on_output.py --help
      "output_value": float,
      "items": [{"evidence": str, "relationship": "support|contradict", "shap": float}, ...]
   },
-  "credibility": {...} | null,               # token-level on the evidence text (if enabled)
-  "credibility_claim_tokens": {...} | null,  # token-level on the claim (if enabled)
+  "credibility": {...} | null,               # same shape as an nli item, on the combined evidence text
+  "credibility_claim_tokens": {...} | null,  # same shape, on the claim (if enabled)
   "abstained": bool    # true when no evidence was labelled support/contradict (no credibility result)
 }
 ```
@@ -86,30 +91,36 @@ Reading a score: `base_value + sum(shap) = output_value`, the model's probabilit
 
 ## Things to know
 
+- **Sentences by default.** Text is split after `.`, `?` and `!`, at line breaks, and before
+  `Answer:`, so the question and the answer of a Q&A are scored separately. Abbreviations such as
+  `Mr.`, `Atty.` and `No. 13` do not end a sentence. Each sentence is one SHAP feature and masking
+  removes it, so the text is rebuilt exactly and, for up to 10 sentences, the scores are exact Shapley
+  values (computed over every combination, no sampling).
 - **Evidence matters, claim words barely do.** On sample rows the evidence moved the credibility
   probability by up to about 0.3, while single claim words moved it by under 0.02. That is why the
-  per-statement explanation is the main one and the claim-token one is off by default.
+  per-statement explanation is the main one and the claim explanation is off by default.
 - **Abstain rule** matches the pipeline: the credibility model runs only if at least one item is
   labelled support or contradict.
-- **Tokens are whitespace-delimited words** (`"March."`, `"Question:"`), not model sub-word pieces.
-  SHAP's default tokenizer-based masker rebuilt the peso sign as three peso signs, so it explained a
-  slightly different text than the model saw; splitting on whitespace avoids that.
+- **With `unit="word"`, words are whitespace-delimited** (`"March."`, `"Question:"`), not model
+  sub-word pieces. SHAP's default tokenizer-based masker rebuilt the peso sign as three peso signs, so
+  it explained a slightly different text than the model saw; splitting on whitespace avoids that.
 - **Inputs are stripped** before they reach the model, like `classify_relationship` and
   `classify_credibility` do. A trailing newline alone can flip a near 50/50 verdict.
-- **Whitespace:** for the credibility evidence text (which has newlines) SHAP's masker rebuilds the
-  text with newlines turned into spaces, so token-level results add up exactly only against that
+- **Whitespace (word level only):** for the credibility evidence text (which has newlines) SHAP's
+  word masker rebuilds newlines as spaces, so word-level results add up exactly only against that
   collapsed text; `additivity_gap` reports the difference to the original (about 0.01 or less).
-  NLI items and the evidence-level explanation have no such gap.
+  Sentence-level and evidence-level results have no such gap.
 - **Near ties:** the verdict can differ from the pipeline's when the model is within about 0.01 of
   50/50, because padding to 512 (pipeline) and padding to the batch (here) give float-level
   differences.
-- **Speed:** about 30 to 60 seconds per row on CPU, mostly the NLI token explanations. Do not run it
-  over every row of a large spreadsheet by default.
+- **Speed:** about 3 seconds per row on CPU at sentence level, about 25 seconds per row at word level
+  (the default `max_evals`). Running it over every row of a large spreadsheet still takes a while.
 - Most retrieved items are labelled `support` (about 79% in `pipeline_assessment.xlsx`), so many rows
   look alike.
 
 ## Checks
 
-`python test_shap_explain.py` verifies, on small examples: SHAP scores add up to the model output;
-evidence-level scores equal brute-force Shapley values; labels match the pipeline's own
-tokenisation and argmax; the output is JSON-serialisable; the abstain path works.
+`python test_shap_explain.py` verifies, on small examples: sentence splitting (abbreviations,
+exact rebuild); SHAP scores add up to the model output; sentence-level and evidence-level scores
+equal brute-force Shapley values; labels match the pipeline's own tokenisation and argmax; the peso
+sign survives word level; the output is JSON-serialisable; the abstain path works.

@@ -7,14 +7,15 @@ label maps and the 512-token claim/evidence pair encoding mirror that file so
 the explanations describe the same models the pipeline runs.
 
 Three explanations, all returned by shap_explain():
-  - NLI, per evidence item: token-level SHAP on the evidence (claim held fixed)
+  - NLI, per evidence item: SHAP per sentence of the evidence (claim held fixed); per word optional
   - credibility, per evidence statement: which retrieved statements drove the verdict (main one)
-  - credibility, token-level on the evidence text or on the claim (both optional)
+  - credibility, per sentence of the evidence text or of the claim (both optional)
 
 Usage, the output format, which model folders to use and known quirks: see SHAP_README.md.
 """
 import json
 import os
+import re
 from pathlib import Path
 
 import numpy as np
@@ -98,6 +99,51 @@ def word_masker(bundle):
     return shap.maskers.Text(r"\s+", mask_token=bundle.tokenizer.mask_token)
 
 
+# A sentence ends after . ? ! (or at a line break), and "Answer:" always starts a new one so the
+# question and the answer are scored separately.
+SENTENCE_BOUNDARY = re.compile(r"(?<=[.?!])\s+|\s+(?=Answer:)|\n+")
+ABBREVIATIONS = ("Mr.", "Mrs.", "Ms.", "Dr.", "Jr.", "Sr.", "Atty.", "Hon.", "Engr.", "Sps.", "St.",
+                 "vs.", "Inc.", "Co.", "Corp.", "Ltd.")
+
+
+def split_sentences(text):
+    """
+    Split text into sentences whose concatenation is exactly `text` (each keeps its trailing
+    whitespace). Does not split after common abbreviations ("Mr.", "Atty.") or after "No." when a
+    number follows ("No. 13"), so those stay inside their sentence.
+    """
+    parts, start = [], 0
+    for m in SENTENCE_BOUNDARY.finditer(text):
+        piece = text[start:m.end()].rstrip()
+        rest = text[m.end():]
+        if not rest.startswith("Answer:") and (
+            piece.endswith(ABBREVIATIONS) or (piece.endswith("No.") and rest[:1].isdigit())
+        ):
+            continue
+        parts.append(text[start:m.end()])
+        start = m.end()
+    parts.append(text[start:])
+    return [p for p in parts if p]
+
+
+def explain_segments(predict, segments, class_idx, max_evals=500):
+    """
+    SHAP over text segments (sentences): each segment is one feature and masking it removes it.
+    predict(list_of_texts) -> probabilities. Exact Shapley values for up to 10 segments.
+    Returns (shap values for class_idx, base value = output with every segment removed).
+    """
+    n = len(segments)
+
+    def f(masks):
+        return predict(["".join(s for s, keep in zip(segments, m) if keep > 0.5) for m in np.asarray(masks)])
+
+    explainer = shap.Explainer(
+        f, shap.maskers.Independent(np.zeros((1, n))), algorithm="exact" if n <= 10 else "permutation"
+    )
+    exp = explainer(np.ones((1, n)), max_evals=max(max_evals, 2 ** n if n <= 10 else 2 * n + 1))
+    return exp.values[0][:, class_idx], float(exp.base_values[0][class_idx])
+
+
 def load_models(device="cpu"):
     dev = get_device(device)
     return {
@@ -106,49 +152,66 @@ def load_models(device="cpu"):
     }
 
 
-def explain_pair(bundle, claim, evidence_text, max_evals=500, explain_class=None):
-    """
-    Explain one (claim, evidence_text) prediction at token level.
+def resolve_class(bundle, probs, explain_class):
+    """Index of the class to explain: the predicted one by default, or a label name / index."""
+    if explain_class is None:
+        return int(np.argmax(probs))
+    if isinstance(explain_class, str):
+        return {v: k for k, v in bundle.id2label.items()}[explain_class]
+    return int(explain_class)
 
+
+def explain_text(bundle, predict, text, class_idx, unit, max_evals):
+    """
+    SHAP over one text whose other half of the pair is held fixed inside predict(list_of_texts).
+    unit "sentence": sentence features, exact rebuild. unit "word": SHAP's text masker over
+    whitespace words (rebuilds newlines as spaces, which additivity_gap then reports).
+    Returns (segments [{"text", "shap"}], base_value).
+    """
+    if unit == "sentence":
+        segments = split_sentences(text)
+        values, base_value = explain_segments(predict, segments, class_idx, max_evals)
+        return [{"text": s.strip(), "shap": float(v)} for s, v in zip(segments, values)], base_value
+    if unit != "word":
+        raise ValueError(f"unit must be 'sentence' or 'word', not {unit!r}")
+    explainer = shap.Explainer(
+        predict, word_masker(bundle), output_names=[bundle.id2label[i] for i in range(len(bundle.id2label))]
+    )
+    exp = explainer([text], max_evals=max_evals)
+    values = exp.values[0][:, class_idx]
+    return ([{"text": t.strip(), "shap": float(v)} for t, v in zip(list(exp.data[0]), values)],
+            float(exp.base_values[0][class_idx]))
+
+
+def explain_pair(bundle, claim, evidence_text, max_evals=500, explain_class=None, unit="sentence"):
+    """
+    Explain one (claim, evidence_text) prediction by masking parts of the evidence text.
+
+    unit: "sentence" (default) or "word".
     explain_class: label name or index to explain; None explains the predicted class.
     Returns a JSON-serialisable dict.
     """
     evidence_text = str(evidence_text)
     probs = bundle.predict_proba(claim, [evidence_text])[0]
     predicted_idx = int(np.argmax(probs))
+    class_idx = resolve_class(bundle, probs, explain_class)
 
-    if explain_class is None:
-        class_idx = predicted_idx
-    elif isinstance(explain_class, str):
-        class_idx = {v: k for k, v in bundle.id2label.items()}[explain_class]
-    else:
-        class_idx = int(explain_class)
-
-    explainer = shap.Explainer(
-        lambda texts: bundle.predict_proba(claim, list(texts)),
-        word_masker(bundle),
-        output_names=[bundle.id2label[i] for i in range(len(bundle.id2label))],
+    segments, base_value = explain_text(
+        bundle, lambda texts: bundle.predict_proba(claim, list(texts)), evidence_text, class_idx, unit, max_evals
     )
-    exp = explainer([evidence_text], max_evals=max_evals)
-
-    values = exp.values[0][:, class_idx]
-    base_value = float(exp.base_values[0][class_idx])
-    tokens = list(exp.data[0])
-
-    output_value = float(base_value + values.sum())
-    explained_prob = float(probs[class_idx])
+    output_value = float(base_value + sum(s["shap"] for s in segments))
     return {
         "claim": claim,
         "evidence": evidence_text,
         "predicted_label": bundle.id2label[predicted_idx],
         "probabilities": {bundle.id2label[i]: float(p) for i, p in enumerate(probs)},
         "explained_label": bundle.id2label[class_idx],
-        "base_value": base_value,
-        # base_value + sum(shap) is the model output on the masker's rebuilt text, which has
-        # newlines collapsed to spaces; the gap below is that difference vs. the original text.
+        "unit": unit,
+        "base_value": base_value,  # model output with all of the evidence text masked
         "output_value": output_value,
-        "additivity_gap": abs(output_value - explained_prob),
-        "tokens": [{"token": t.strip(), "shap": float(v)} for t, v in zip(tokens, values)],
+        # 0 for sentences; for words, the difference caused by SHAP rebuilding newlines as spaces
+        "additivity_gap": abs(output_value - float(probs[class_idx])),
+        "segments": segments,
     }
 
 
@@ -222,68 +285,58 @@ def explain_evidence_level(bundle, claim, items_with_labels, explain_class=None,
     }
 
 
-def explain_claim_tokens(bundle, claim, evidence_text, max_evals=500, explain_class=None):
+def explain_claim_tokens(bundle, claim, evidence_text, max_evals=500, explain_class=None, unit="sentence"):
     """
-    Token-level SHAP on the *claim* for the credibility model, with the evidence text held fixed.
-    Shows which words of the claim drive the verdict (the evidence-level explanation shows the
-    evidence side). Like explain_pair, the masker rebuilds the claim with whitespace collapsed, so
-    base_value + sum(shap) is exact against the collapsed claim; additivity_gap reports the
-    difference vs the original claim.
+    SHAP on the *claim* for the credibility model, with the evidence text held fixed: which
+    sentences (or words) of the claim drive the verdict. The evidence-level explanation shows
+    the evidence side. unit: "sentence" (default) or "word".
     """
     claim = str(claim)
     probs = bundle.predict_pairs([claim], [evidence_text])[0]
     predicted_idx = int(np.argmax(probs))
-    if explain_class is None:
-        class_idx = predicted_idx
-    elif isinstance(explain_class, str):
-        class_idx = {v: k for k, v in bundle.id2label.items()}[explain_class]
-    else:
-        class_idx = int(explain_class)
+    class_idx = resolve_class(bundle, probs, explain_class)
 
-    explainer = shap.Explainer(
-        lambda texts: bundle.predict_pairs(list(texts), [evidence_text] * len(texts)),
-        word_masker(bundle),
-        output_names=[bundle.id2label[i] for i in range(len(bundle.id2label))],
+    segments, base_value = explain_text(
+        bundle, lambda texts: bundle.predict_pairs(list(texts), [evidence_text] * len(texts)),
+        claim, class_idx, unit, max_evals,
     )
-    exp = explainer([claim], max_evals=max_evals)
-    values = exp.values[0][:, class_idx]
-    base_value = float(exp.base_values[0][class_idx])
-    output_value = float(base_value + values.sum())
-
+    output_value = float(base_value + sum(seg["shap"] for seg in segments))
     return {
         "claim": claim,
         "evidence": evidence_text,
         "predicted_label": bundle.id2label[predicted_idx],
         "probabilities": {bundle.id2label[i]: float(p) for i, p in enumerate(probs)},
         "explained_label": bundle.id2label[class_idx],
-        "base_value": base_value,  # model output with every claim word masked
+        "unit": unit,
+        "base_value": base_value,  # model output with all of the claim masked
         "output_value": output_value,
         "additivity_gap": abs(output_value - float(probs[class_idx])),
-        "tokens": [{"token": t.strip(), "shap": float(v)} for t, v in zip(list(exp.data[0]), values)],
+        "segments": segments,
     }
 
 
 def shap_explain(claim, evidence_items, models=None, max_evals=500, explain_class=None, device="cpu",
-                 token_level_credibility=True, claim_level_credibility=False):
+                 token_level_credibility=True, claim_level_credibility=False, unit="sentence"):
     """
     claim: the 'Question: ... Answer: ...' string being assessed.
     evidence_items: list of retrieved evidence strings (same format).
     models: result of load_models(); loaded on demand if omitted (pass it in for repeated calls).
-    token_level_credibility: also run the (slow, noisy) token-level credibility explanation of the evidence.
-    claim_level_credibility: also explain the claim's own words for the credibility model (off by
-        default: slow, and on the real sample rows each claim word moved the verdict by under 0.02).
+    unit: "sentence" (default) or "word": the pieces the NLI, credibility-text and claim
+        explanations are scored in. The evidence-level explanation is always per statement.
+    token_level_credibility: also explain the combined credibility evidence text in `unit` pieces.
+    claim_level_credibility: also explain the claim for the credibility model (off by default).
 
-    Returns {"claim", "nli": [per-evidence token-level explanation + relationship],
-             "credibility": token-level explanation of the evidence text or None (also None if disabled),
+    Returns {"claim", "nli": [per-evidence explanation + relationship],
+             "credibility": explanation of the combined evidence text or None (also None if disabled),
              "credibility_evidence_level": per-statement explanation or None,
-             "credibility_claim_tokens": token-level explanation of the claim or None (also None if disabled),
+             "credibility_claim_tokens": explanation of the claim or None (also None if disabled),
              "abstained": bool}.
     """
     models = models or load_models(device)
 
     nli_results = []
     for evidence in evidence_items:
-        result = explain_pair(models["nli"], claim, evidence, max_evals, explain_class)
+        result = explain_pair(models["nli"], claim, evidence, max_evals, explain_class, unit)
         result["relationship"] = result["predicted_label"]
         nli_results.append(result)
 
@@ -294,13 +347,13 @@ def shap_explain(claim, evidence_items, models=None, max_evals=500, explain_clas
     credibility_claim_tokens = None
     if n_evidence >= MIN_EVIDENCE_FOR_CREDIBILITY:
         if token_level_credibility:
-            credibility = explain_pair(models["cred"], claim, evidence_text, max_evals, explain_class)
+            credibility = explain_pair(models["cred"], claim, evidence_text, max_evals, explain_class, unit)
         credibility_evidence_level = explain_evidence_level(
             models["cred"], claim, labelled, explain_class, max_evals
         )
         if claim_level_credibility:
             credibility_claim_tokens = explain_claim_tokens(
-                models["cred"], claim, evidence_text, max_evals, explain_class
+                models["cred"], claim, evidence_text, max_evals, explain_class, unit
             )
         abstained = False
     else:

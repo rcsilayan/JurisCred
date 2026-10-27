@@ -2,7 +2,7 @@
 Smoke test for shap_explain.py. Run with: python test_shap_explain.py
 
 Checks, per model:
-  1. SHAP additivity: base_value + sum(token SHAP) == model probability of the explained class.
+  1. SHAP additivity: base_value + sum(SHAP) == model probability of the explained class, and\n     per-sentence scores equal brute-force Shapley values.
   2. Agreement with the pipeline's own method (pad to max_length=512, argmax) on the predicted label.
   3. The result is JSON-serialisable.
 Also exercises the abstain path (fewer than 2 support/contradict items).
@@ -40,23 +40,63 @@ def pipeline_style_label(bundle, claim, evidence):
     return bundle.id2label[int(torch.argmax(logits, dim=1))]
 
 
-def check(name, bundle, claim, evidence, max_evals):
-    result = se.explain_pair(bundle, claim, evidence, max_evals=max_evals)
+def brute_force_shapley(value, n):
+    """Exact Shapley values by enumerating every subset; value(set_of_kept_indices) -> float."""
+    from itertools import combinations
+    from math import factorial
+    phi = []
+    for i in range(n):
+        others = [j for j in range(n) if j != i]
+        total = 0.0
+        for k in range(n):
+            for sub in combinations(others, k):
+                w = factorial(k) * factorial(n - k - 1) / factorial(n)
+                total += w * (value(set(sub) | {i}) - value(set(sub)))
+        phi.append(total)
+    return phi
+
+
+def check(name, bundle, claim, evidence, max_evals, unit="sentence"):
+    result = se.explain_pair(bundle, claim, evidence, max_evals=max_evals, unit=unit)
     json.dumps(result)  # must serialise
-    # SHAP's masker rebuilds the text with whitespace collapsed, so base + sum(shap) must equal the
-    # model output on that collapsed text exactly; the gap to the original text is reported, not failed.
     class_idx = {v: k for k, v in bundle.id2label.items()}[result["explained_label"]]
-    collapsed_prob = float(bundle.predict_proba(claim, [" ".join(evidence.split())])[0][class_idx])
-    gap = abs(result["output_value"] - collapsed_prob)
+    if unit == "sentence":
+        # sentences are rebuilt exactly, so base + sum(shap) must equal the model output on the
+        # original text, and the scores must equal brute-force Shapley values over the sentences
+        pieces = se.split_sentences(evidence)
+        brute = brute_force_shapley(
+            lambda keep: float(bundle.predict_proba(claim, ["".join(pieces[i] for i in sorted(keep))])[0][class_idx]),
+            len(pieces))
+        diff = max(abs(a - b) for a, b in zip(brute, [seg["shap"] for seg in result["segments"]]))
+        ok_add = result["additivity_gap"] < 1e-5 and diff < 1e-5
+        detail = f"gap={result['additivity_gap']:.2e}, max diff vs brute-force Shapley={diff:.2e}"
+    else:
+        # the word masker rebuilds newlines as spaces: exact against the collapsed text
+        collapsed = float(bundle.predict_proba(claim, [" ".join(evidence.split())])[0][class_idx])
+        gap = abs(result["output_value"] - collapsed)
+        ok_add = gap < 1e-3 and result["additivity_gap"] < 0.02
+        detail = f"gap vs collapsed text={gap:.2e}, vs original={result['additivity_gap']:.2e}"
     pipeline_label = pipeline_style_label(bundle, claim, evidence)
-    ok_add = gap < 1e-3 and result["additivity_gap"] < 0.02
     ok_label = pipeline_label == result["predicted_label"]
-    top = sorted(result["tokens"], key=lambda t: abs(t["shap"]), reverse=True)[:5]
-    print(f"[{name}] predicted={result['predicted_label']} probs={result['probabilities']}")
-    print(f"  additivity gap vs collapsed text={gap:.2e}, vs original text={result['additivity_gap']:.2e} -> {'OK' if ok_add else 'FAIL'}")
+    top = sorted(result["segments"], key=lambda t: abs(t["shap"]), reverse=True)[:4]
+    print(f"[{name}, per {unit}] predicted={result['predicted_label']} ({max(result['probabilities'].values()):.2f})")
+    print(f"  additivity: {detail} -> {'OK' if ok_add else 'FAIL'}")
     print(f"  pipeline label={pipeline_label} -> {'OK' if ok_label else 'FAIL'}")
-    print(f"  top tokens: {[(t['token'], round(t['shap'], 3)) for t in top]}")
+    print(f"  strongest: {[(t['text'][:40], round(t['shap'], 3)) for t in top]}")
     return ok_add and ok_label
+
+
+def check_sentence_split():
+    """Sentence splitting keeps abbreviations and exhibit numbers together and rebuilds text exactly."""
+    cases = {
+        "Question: Mr. Witness, did you sign it? Answer: Yes. It was May 3.": 3,
+        "Question: In Question No. 13, did you say that? Answer: No. I never said that.": 3,
+        "Question: Did Atty. Cruz sign? Answer: Yes, sir.": 2,
+        "Supporting evidence:\nQuestion: A? Answer: B.\nContradicting evidence:\n": 4,
+    }
+    ok = all(len(se.split_sentences(t)) == n and "".join(se.split_sentences(t)) == t for t, n in cases.items())
+    print(f"[sentence split] abbreviations, numbers, exact rebuild -> {'OK' if ok else 'FAIL'}")
+    return ok
 
 
 def check_evidence_level(bundle):
@@ -100,43 +140,41 @@ def check_evidence_level(bundle):
 
 
 def check_claim_level(bundle):
-    """Claim-token SHAP: exact against the whitespace-collapsed claim, and the same label as the pipeline."""
+    """Claim SHAP per sentence: exact against the claim, and the same label as the pipeline."""
     result = se.explain_claim_tokens(bundle, CLAIM, CRED_EVIDENCE, max_evals=200)
     json.dumps(result)
-    cls = {v: k for k, v in bundle.id2label.items()}[result["explained_label"]]
-    collapsed = float(bundle.predict_pairs([" ".join(CLAIM.split())], [CRED_EVIDENCE])[0][cls])
-    gap = abs(result["output_value"] - collapsed)
-    ok_add = gap < 1e-3 and result["additivity_gap"] < 0.02
+    ok_add = result["additivity_gap"] < 1e-5
     ok_label = pipeline_style_label(bundle, CLAIM, CRED_EVIDENCE) == result["predicted_label"]
-    top = sorted(result["tokens"], key=lambda t: abs(t["shap"]), reverse=True)[:5]
-    print(f"[cred claim tokens] predicted={result['predicted_label']} base={result['base_value']:.2f} "
-          f"gap vs collapsed claim={gap:.2e}, vs original={result['additivity_gap']:.2e} -> "
-          f"{'OK' if ok_add and ok_label else 'FAIL'}")
-    print(f"  top claim tokens: {[(t['token'].strip(), round(t['shap'], 3)) for t in top]}")
+    print(f"[cred claim, per sentence] predicted={result['predicted_label']} base={result['base_value']:.2f} "
+          f"gap={result['additivity_gap']:.2e} -> {'OK' if ok_add and ok_label else 'FAIL'}")
+    for t in result["segments"]:
+        print(f"   {t['shap']:+.3f}  {t['text'][:70]}")
     return ok_add and ok_label
 
 
 def check_multibyte(bundle):
-    """Multi-byte characters (the peso sign) must survive SHAP's text rebuild: gap must be ~0."""
-    evidence = "Question: Who withdrew the ₱30,000 on August 12 shown in Exhibit D? Answer: I did, sir."
-    result = se.explain_pair(bundle, CLAIM, evidence, max_evals=100)
+    """Word level: the peso sign must survive SHAP's text rebuild (gap ~0)."""
+    evidence = "Question: Who withdrew the \u20b130,000 on August 12 shown in Exhibit D? Answer: I did, sir."
+    result = se.explain_pair(bundle, CLAIM, evidence, max_evals=100, unit="word")
     json.dumps(result)
-    ok = result["additivity_gap"] < 1e-6 and any("₱" in t["token"] for t in result["tokens"])
-    print(f"[multi-byte text] additivity gap={result['additivity_gap']:.2e}, "
-          f"peso sign kept in tokens={any(chr(0x20b1) in t['token'] for t in result['tokens'])} -> {'OK' if ok else 'FAIL'}")
+    kept = any("\u20b1" in t["text"] for t in result["segments"])
+    ok = result["additivity_gap"] < 1e-6 and kept
+    print(f"[multi-byte text, per word] additivity gap={result['additivity_gap']:.2e}, "
+          f"peso sign kept={kept} -> {'OK' if ok else 'FAIL'}")
     return ok
 
 
 if __name__ == "__main__":
     models = se.load_models("cpu")
     results = [
+        check_sentence_split(),
         check("nli", models["nli"], CLAIM, EVIDENCE[0], max_evals=200),
-        check("cred", models["cred"], CLAIM, CRED_EVIDENCE, max_evals=300),
+        check("cred evidence text", models["cred"], CLAIM, CRED_EVIDENCE, max_evals=300),
+        check("nli", models["nli"], CLAIM, EVIDENCE[0], max_evals=200, unit="word"),
+        check_multibyte(models["nli"]),
+        check_evidence_level(models["cred"]),
+        check_claim_level(models["cred"]),
     ]
-
-    results.append(check_multibyte(models["nli"]))
-    results.append(check_evidence_level(models["cred"]))
-    results.append(check_claim_level(models["cred"]))
 
     abstain = se.shap_explain(CLAIM, [], models=models, max_evals=100)
     json.dumps(abstain)

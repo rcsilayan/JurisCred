@@ -8,7 +8,7 @@ Examples:
   python run_shap_on_output.py --n 6                  # 6 random rows
   python run_shap_on_output.py --only-wrong --n 10    # rows where the pipeline's verdict was wrong
   python run_shap_on_output.py --index 261 991        # specific rows (spreadsheet row numbers)
-  python run_shap_on_output.py --n 3 --top 8          # keep only the 8 strongest tokens per list
+  python run_shap_on_output.py --n 3 --unit word      # score words instead of sentences
 """
 import argparse
 import ast
@@ -29,20 +29,22 @@ parser.add_argument("--only-wrong", action="store_true",
 parser.add_argument("--index", type=int, nargs="+", help="explain these spreadsheet row numbers instead of sampling")
 parser.add_argument("--max-evals", type=int, default=150, help="SHAP evaluation budget per explanation")
 parser.add_argument("--token-credibility", action="store_true",
-                    help="also run the slow token-level explanation of the credibility evidence text")
-parser.add_argument("--claim-tokens", action="store_true", help="also explain the claim's words (credibility model)")
-parser.add_argument("--top", type=int, default=None, help="keep only the N strongest tokens in each token list")
+                    help="also explain the combined credibility evidence text (per --unit)")
+parser.add_argument("--claim-tokens", action="store_true", help="also explain the claim (credibility model)")
+parser.add_argument("--unit", choices=("sentence", "word"), default="sentence",
+                    help="score the NLI/claim/evidence-text explanations per sentence (default) or per word")
+parser.add_argument("--top", type=int, default=None, help="keep only the N strongest segments in each list")
 parser.add_argument("--device", default="cpu", help="cpu, cuda or mps")
 args = parser.parse_args()
 
 
-def trim_tokens(explanation, top):
-    """Keep the `top` tokens with the largest |shap| (in their original order) to shrink the JSON."""
-    if not explanation or not top or not explanation.get("tokens"):
+def trim_segments(explanation, top):
+    """Keep the `top` segments with the largest |shap| (in their original order) to shrink the JSON."""
+    if not explanation or not top or not explanation.get("segments"):
         return
-    tokens = explanation["tokens"]
-    keep = {id(t) for t in sorted(tokens, key=lambda t: abs(t["shap"]), reverse=True)[:top]}
-    explanation["tokens"] = [t for t in tokens if id(t) in keep]
+    segments = explanation["segments"]
+    keep = {id(t) for t in sorted(segments, key=lambda t: abs(t["shap"]), reverse=True)[:top]}
+    explanation["segments"] = [t for t in segments if id(t) in keep]
 
 
 df = pd.read_excel(args.input)
@@ -65,11 +67,12 @@ for idx, row in df.iterrows():
     out = se.shap_explain(
         claim, [e["evidence"] for e in items], models=models, max_evals=args.max_evals,
         token_level_credibility=args.token_credibility, claim_level_credibility=args.claim_tokens,
+        unit=args.unit,
     )
     for r in out["nli"]:
-        trim_tokens(r, args.top)
-    trim_tokens(out["credibility"], args.top)
-    trim_tokens(out["credibility_claim_tokens"], args.top)
+        trim_segments(r, args.top)
+    trim_segments(out["credibility"], args.top)
+    trim_segments(out["credibility_claim_tokens"], args.top)
 
     evidence_level = out["credibility_evidence_level"]
     mine = evidence_level["predicted_label"] if evidence_level else None
