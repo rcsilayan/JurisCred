@@ -55,11 +55,15 @@ explanations are scored in), `explain_class` (default: the predicted class; or a
 From a spreadsheet:
 
 ```
-python run_shap_on_output.py --n 6                 # 6 random rows of excel/pipeline_assessment.xlsx
+python run_shap_on_output.py --n 6                 # 6 random rows of the pipeline output
 python run_shap_on_output.py --only-wrong --n 10   # rows the pipeline got wrong
 python run_shap_on_output.py --n 3 --unit word     # score words instead of sentences
 python run_shap_on_output.py --help
 ```
+
+The script reads the pipeline output from the first file that exists of `assessment.xlsx` (where
+`JurisCred_architecture.py` writes it) and `excel/pipeline_assessment.xlsx`; `--input <file>` picks
+another one. It prints which file it read.
 
 ## Output
 
