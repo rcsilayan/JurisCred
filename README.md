@@ -1,9 +1,9 @@
 # JurisCred: Statement-Level RoBERTa Classification for Detecting Credibility Assessment Statements in Witness Testimonies of Philippine Lower Courts' Breach of Contract Cases
 Developed by the Student Researchers from the Computer Science Department of Adamson University:
-Jomari C. Flores
-John Angelus Catalan
-Aldrin B. Navarro
-Reinbert C. Silayan
+\nJomari C. Flores
+\nJohn Angelus Catalan
+\nAldrin B. Navarro
+\nReinbert C. Silayan
 
 # What is JurisCred?
 JurisCred is a Retrieval Augmented Classification (RAC) architecture developed by us to Classify credibility on statements from Lower Court Breach of Contract cases in the Philippines. 
