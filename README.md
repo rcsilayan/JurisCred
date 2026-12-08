@@ -1,16 +1,14 @@
 # JurisCred: Statement-Level RoBERTa Classification for Detecting Credibility Assessment Statements in Witness Testimonies of Philippine Lower Courts' Breach of Contract Cases
-
 **Developed by Student Researchers from the Computer Science Department of Adamson University:**
 * Jomari C. Flores
 * John Angelus Catalan
 * Aldrin B. Navarro
 * Reinbert C. Silayan
-
 ---
-
 ## What is JurisCred?
+**JurisCred** is a Retrieval-Augmented Classification (RAC) architecture developed to assess statement-level credibility in witness testimonies from Philippine lower-court breach of contract cases
 
-**JurisCred** is a Retrieval-Augmented Classification (RAC) architecture developed to assess statement-level credibility in witness testimonies from Philippine lower-court breach of contract cases.
+-
 The pipeline combines two-stage hybrid retrieval (`BAAI/bge-m3` dense search + cleaned BM25 + `BAAI/bge-reranker-v2-m3`), a weighted Natural Language Inference (NLI) transformer ensemble (`mDeBERTa-v3`, `XLM-RoBERTa-Large`, and `BGE-M3`), a statement-level Credibility classifier (`jcblaise/roberta-tagalog-large`), and optional SHAP explainability.
 ---
 ### Ethical Scope & Data Disclaimer
@@ -65,9 +63,7 @@ The pipeline combines two-stage hybrid retrieval (`BAAI/bge-m3` dense search + c
 * **Generalizability:** Because the few-shot synthetic generation was modeled on a limited variety of Philippine breach of contract transcripts, model generalizability and document segmentation accuracy are not guaranteed across unseen court formatting styles or other case types.
 ---
 ## References & Foundation Models
-
 This project builds upon the following pretrained models and research works:
-
 * **RoBERTa-Tagalog:** Cruz, J. C. B., & Cheng, C. (2021). *Improving Large-scale Language Models and Resources for Filipino*. arXiv preprint [arXiv:2111.06053](https://arxiv.org/abs/2111.06053).
 * **BGE-M3 Embedding & Reranker:** Chen, J., Xiao, S., Zhang, P., Luo, K., Lian, D., & Liu, Z. (2024). *BGE M3-Embedding: Multi-Lingual, Multi-Functionality, Multi-Granularity Text Embeddings Through Self-Knowledge Distillation*. arXiv preprint [arXiv:2402.03216](https://arxiv.org/abs/2402.03216).
 * **LLM-Based Dense Retrieval Foundation:** Li, C., Liu, Z., Xiao, S., & Shao, Y. (2023). *Making Large Language Models A Better Foundation For Dense Retrieval*. arXiv preprint [arXiv:2312.15503](https://arxiv.org/abs/2312.15503).
