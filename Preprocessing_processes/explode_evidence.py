@@ -3,7 +3,6 @@ import json
 import ast
 
 
-
 def explode_evidences(df):
     """
     Explodes the evidence columns so each evidence item becomes a separate row.
@@ -50,12 +49,12 @@ def explode_evidences(df):
     return pd.concat(frames, ignore_index=True)
 
 if __name__ == "__main__":
-    df = pd.read_excel("IgnoreByGit/synthetic_generation/synthetic_and_real_updated.xlsx")  # Load your DataFrame from Excel
+    df = pd.read_excel("IgnoreByGit/Updated_Cred_moreNEI.xlsx")  # Load your DataFrame from Excel
     exploded_df = explode_evidences(df)
     print(f"Count of rows in the exploded DataFrame: {len(exploded_df)}")  # Display the count of rows in the exploded DataFrame
     print(exploded_df.dtypes)
     print(exploded_df.dtypes)
 
-    exploded_df.to_excel("IgnoreByGit/synthetic_generation/synthetic_and_real_updated_exploded.xlsx", index=False)
+    exploded_df.to_excel("IgnoreByGit/Updated_Cred_moreNEI_exploded.xlsx", index=False)
     print(exploded_df.head())
 # 
