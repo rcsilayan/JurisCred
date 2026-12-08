@@ -9,6 +9,7 @@
 ---
 
 ## What is JurisCred?
+
 **JurisCred** is a Retrieval-Augmented Classification (RAC) architecture developed to assess statement-level credibility in witness testimonies from Philippine lower-court breach of contract cases.
 The pipeline combines two-stage hybrid retrieval (`BAAI/bge-m3` dense search + cleaned BM25 + `BAAI/bge-reranker-v2-m3`), a weighted Natural Language Inference (NLI) transformer ensemble (`mDeBERTa-v3`, `XLM-RoBERTa-Large`, and `BGE-M3`), a statement-level Credibility classifier (`jcblaise/roberta-tagalog-large`), and optional SHAP explainability.
 ---
